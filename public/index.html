@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Packet Defender — 3D Multiplayer Arena</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { overflow: hidden; background: #070b14; color: #e6f1ff; font-family: system-ui, sans-serif; touch-action: none; }
+    #hud { position: fixed; top: 12px; left: 12px; right: 12px; display: flex; justify-content: space-between; pointer-events: none; z-index: 10; }
+    .pill { background: rgba(10, 18, 36, 0.78); border: 1px solid #1e3a5f; padding: 8px 14px; border-radius: 999px; font-size: 14px; pointer-events: auto; }
+    #shareBtn { cursor: pointer; color: #5ce1e6; }
+    #toast { position: fixed; top: 60px; left: 50%; transform: translateX(-50%); background: rgba(92,225,230,0.18); border: 1px solid #5ce1e6; padding: 6px 14px; border-radius: 8px; display: none; z-index: 10; }
+    #gate { position: fixed; inset: 0; background: rgba(5,9,18,0.94); display: flex; align-items: center; justify-content: center; z-index: 50; }
+    .card { background: #0d1629; border: 1px solid #24406b; border-radius: 14px; padding: 24px; width: min(92vw, 360px); display: flex; flex-direction: column; gap: 12px; }
+    .card h2 { color: #5ce1e6; }
+    .card p { font-size: 13px; color: #9db2ce; }
+    .card input, .card button { padding: 12px; border-radius: 8px; border: 1px solid #2b4a77; background: #081020; color: #fff; font-size: 15px; }
+    .card button { background: #5ce1e6; color: #06101c; font-weight: 700; border: none; cursor: pointer; }
+    #mobile { position: fixed; bottom: 20px; left: 20px; right: 20px; display: none; justify-content: space-between; align-items: flex-end; z-index: 20; pointer-events: none; }
+    .btn { width: 68px; height: 68px; border-radius: 50%; background: rgba(92,225,230,0.22); border: 2px solid #5ce1e6; color: #fff; font-weight: 700; pointer-events: auto; }
+    #pad { width: 120px; height: 120px; border-radius: 50%; background: rgba(255,255,255,0.06); border: 1px solid rgba(92,225,230,0.4); position: relative; pointer-events: auto; }
+    #stick { width: 48px; height: 48px; border-radius: 50%; background: rgba(92,225,230,0.55); position: absolute; left: 36px; top: 36px; }
+    @media (pointer: coarse) { #mobile { display: flex; } }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div class="pill" id="timer">02:30</div>
+    <div class="pill" id="score">Score: 0</div>
+    <button class="pill" id="shareBtn">Copy Match Link</button>
+  </div>
+  <div id="toast"></div>
+
+  <div id="gate">
+    <form class="card" id="gateForm">
+      <h2>Packet Defender</h2>
+      <p>Defend the DNS Relay, Auth Gate, and Vault Core in 2:30 rounds. Enter your name & email to unlock play.</p>
+      <input id="playerName" placeholder="Your callsign" required />
+      <input id="playerEmail" type="email" placeholder="you@example.com" required />
+      <button type="submit">Unlock & Play</button>
+    </form>
+  </div>
+
+  <div id="mobile">
+    <div id="pad"><div id="stick"></div></div>
+    <div style="display:flex; gap:12px;">
+      <button class="btn" id="abilityBtn">EMP</button>
+      <button class="btn" id="fireBtn">FIRE</button>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+  <script src="https://unpkg.com/colyseus.js@0.15.22/dist/colyseus.js"></script>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const gate = document.getElementById("gate");
+    const timerEl = document.getElementById("timer");
+    const scoreEl = document.getElementById("score");
+    const toastEl = document.getElementById("toast");
+
+    function showToast(msg) {
+      toastEl.textContent = msg;
+      toastEl.style.display = "block";
+      setTimeout(() => (toastEl.style.display = "none"), 2400);
+    }
+
+    // Three.js Setup
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x070b14, 0.016);
+    const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 200);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(innerWidth, innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    scene.add(new THREE.AmbientLight(0x88bbee, 0.9));
+    const dir = new THREE.DirectionalLight(0xffffff, 1);
+    dir.position.set(15, 25, 10);
+    scene.add(dir);
+
+    const grid = new THREE.GridHelper(60, 30, 0x1b4f72, 0x0e2238);
+    scene.add(grid);
+
+    const meshes = {};
+    const nodeMeshes = {};
+    const bullets = [];
+    const pulses = [];
+    const keys = {};
+    let myId = null, room = null;
+    let me = { x: 0, z: 0, rot: 0 };
+    let abilityCd = 0;
+
+    function createPlayerMesh(color) {
+      const m = new THREE.Mesh(
+        new THREE.ConeGeometry(0.9, 2, 6),
+        new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.25 })
+      );
+      m.rotation.x = Math.PI / 2;
+      m.position.y = 1;
+      scene.add(m);
+      return m;
+    }
+
+    function shoot() {
+      if (!room) return;
+      const dx = Math.sin(me.rot), dz = Math.cos(me.rot);
+      room.send("shoot", { x: me.x, z: me.z, dx, dz });
+    }
+
+    function useAbility() {
+      if (!room || abilityCd > 0) return;
+      abilityCd = 5;
+      room.send("ability");
+      showToast("TLS Pulse Activated!");
+    }
+
+    // Input
+    addEventListener("keydown", (e) => {
+      keys[e.code] = true;
+      if (e.code === "Space") useAbility();
+    });
+    addEventListener("keyup", (e) => (keys[e.code] = false));
+    addEventListener("mousedown", () => { if (room) shoot(); });
+    addEventListener("mousemove", (e) => {
+      me.rot = Math.atan2(e.clientX - innerWidth / 2, innerHeight / 2 - e.clientY);
+    });
+    addEventListener("resize", () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+
+    // Touch controls
+    let joy = { x: 0, y: 0 };
+    const pad = document.getElementById("pad"), stick = document.getElementById("stick");
+    pad.addEventListener("touchmove", (e) => {
+      e.preventDefault();
+      const r = pad.getBoundingClientRect(), t = e.touches[0];
+      const dx = Math.max(-40, Math.min(40, t.clientX - (r.left + 60)));
+      const dy = Math.max(-40, Math.min(40, t.clientY - (r.top + 60)));
+      stick.style.transform = `translate(${dx}px, ${dy}px)`;
+      joy.x = dx / 40; joy.y = dy / 40;
+      if (Math.hypot(joy.x, joy.y) > 0.2) me.rot = Math.atan2(joy.x, joy.y);
+    }, { passive: false });
+    pad.addEventListener("touchend", () => {
+      joy = { x: 0, y: 0 }; stick.style.transform = "translate(0,0)";
+    });
+    document.getElementById("fireBtn").onclick = shoot;
+    document.getElementById("abilityBtn").onclick = useAbility;
+
+    document.getElementById("shareBtn").onclick = async () => {
+      if (!room) return;
+      const url = `${location.origin}${location.pathname}?room=${room.id}`;
+      await navigator.clipboard.writeText(url);
+      showToast("Match link copied!");
+    };
+
+    async function connect(name) {
+      const wsProto = location.protocol === "https:" ? "wss" : "ws";
+      const client = new Colyseus.Client(`${wsProto}://${location.host}`);
+      const roomId = params.get("room");
+      room = roomId
+        ? await client.joinById(roomId, { name })
+        : await client.create("arena", { name });
+      myId = room.sessionId;
+      history.replaceState({}, "", `?room=${room.id}`);
+
+      room.onMessage("state", (state) => {
+        const m = String(Math.floor(state.timeLeft / 60)).padStart(2, "0");
+        const s = String(state.timeLeft % 60).padStart(2, "0");
+        timerEl.textContent = `${m}:${s}`;
+
+        // Sync players
+        Object.entries(state.players).forEach(([id, p]) => {
+          if (!meshes[id]) meshes[id] = createPlayerMesh(p.color);
+          if (id !== myId) {
+            meshes[id].position.set(p.x, 1, p.z);
+            meshes[id].rotation.z = -p.rot;
+          } else {
+            scoreEl.textContent = `Score: ${p.score}`;
+          }
+        });
+
+        // Sync nodes
+        state.nodes.forEach((n) => {
+          if (!nodeMeshes[n.id]) {
+            const nm = new THREE.Mesh(
+              new THREE.OctahedronGeometry(1.4),
+              new THREE.MeshStandardMaterial({ color: 0x5ce1e6, emissive: 0x1e88e5, emissiveIntensity: 0.4 })
+            );
+            scene.add(nm);
+            nodeMeshes[n.id] = nm;
+          }
+          nodeMeshes[n.id].position.set(n.x, 1.5, n.z);
+          nodeMeshes[n.id].userData = n;
+        });
+      });
+
+      room.onMessage("shot", (d) => {
+        const b = new THREE.Mesh(
+          new THREE.SphereGeometry(0.28),
+          new THREE.MeshBasicMaterial({ color: 0xffc857 })
+        );
+        b.position.set(d.x, 1, d.z);
+        b.userData = { dx: d.dx, dz: d.dz, life: 60, owner: d.from };
+        scene.add(b);
+        bullets.push(b);
+      });
+
+      room.onMessage("pulse", (d) => {
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(0.5, 1.0, 32),
+          new THREE.MeshBasicMaterial({ color: 0x5ce1e6, side: THREE.DoubleSide, transparent: true, opacity: 0.8 })
+        );
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.set(d.x, 0.2, d.z);
+        ring.userData = { life: 25 };
+        scene.add(ring);
+        pulses.push(ring);
+      });
+
+      room.onMessage("toast", showToast);
+      room.onMessage("roundEnd", () => showToast("Round over! Scores reset."));
+    }
+
+    // Email Gate
+    const saved = localStorage.getItem("pd_player");
+    if (saved) {
+      gate.style.display = "none";
+      connect(JSON.parse(saved).name);
+    }
+
+    document.getElementById("gateForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const name = document.getElementById("playerName").value.trim();
+      const email = document.getElementById("playerEmail").value.trim();
+      await fetch("/api/lead", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, email }),
+      });
+      localStorage.setItem("pd_player", JSON.stringify({ name, email }));
+      gate.style.display = "none";
+      connect(name);
+    };
+
+    // Game Loop
+    let lastSend = 0;
+    function loop(t) {
+      requestAnimationFrame(loop);
+      const speed = 0.26;
+      const mx = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0) + joy.x;
+      const mz = (keys.KeyS || keys.ArrowDown ? 1 : 0) - (keys.KeyW || keys.ArrowUp ? 1 : 0) + joy.y;
+      me.x = Math.max(-28, Math.min(28, me.x + mx * speed));
+      me.z = Math.max(-28, Math.min(28, me.z + mz * speed));
+
+      if (myId && meshes[myId]) {
+        meshes[myId].position.set(me.x, 1, me.z);
+        meshes[myId].rotation.z = -me.rot;
+      }
+
+      if (room && t - lastSend > 50) {
+        room.send("move", me);
+        lastSend = t;
+      }
+
+      if (abilityCd > 0) abilityCd = Math.max(0, abilityCd - 0.016);
+
+      for (let i = bullets.length - 1; i >= 0; i--) {
+        const b = bullets[i];
+        b.position.x += b.userData.dx * 0.9;
+        b.position.z += b.userData.dz * 0.9;
+        b.userData.life--;
+        if (b.userData.owner === myId) {
+          Object.values(nodeMeshes).forEach((nm) => {
+            if (b.position.distanceTo(nm.position) < 1.8) {
+              room.send("hitNode", { nodeId: nm.userData.id });
+              b.userData.life = 0;
+            }
+          });
+        }
+        if (b.userData.life <= 0) { scene.remove(b); bullets.splice(i, 1); }
+      }
+
+      for (let i = pulses.length - 1; i >= 0; i--) {
+        const p = pulses[i];
+        p.scale.multiplyScalar(1.12);
+        p.material.opacity -= 0.032;
+        if (--p.userData.life <= 0) { scene.remove(p); pulses.splice(i, 1); }
+      }
+
+      camera.position.lerp(new THREE.Vector3(me.x, 16, me.z + 18), 0.1);
+      camera.lookAt(me.x, 0, me.z);
+      renderer.render(scene, camera);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
